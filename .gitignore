@@ -1,0 +1,21 @@
+# Eclipse
+.metadata/
+.project
+.classpath
+.settings/
+
+# Maven
+target/
+
+# Local investigations and evidence
+investigations/
+
+# Local configuration
+src/main/java/config/sherlock.properties
+
+# Operating system
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
