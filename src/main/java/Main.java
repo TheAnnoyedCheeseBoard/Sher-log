@@ -1,4 +1,9 @@
+
+
+import cases.AnalysisEngine;
 import cases.DerivedEvidence;
+import cases.InvestigationResults;
+import cases.ResultsView;
 import cases.Evidence;
 import cases.EvidenceProcessor;
 import cases.Investigation;
@@ -118,7 +123,8 @@ public class Main {
 
     /** Returns true if the whole application should exit. */
     private static boolean shell(InvestigationManager mgr, Investigation inv) throws IOException {
-        System.out.println("\nCommands: triage <dir> | catalog | scan <dir> | info <n> | analyze | save | quit\n");
+        results = null;
+        System.out.println("\nCommands: triage <dir> | catalog | scan <dir> | events | event <n> | timeline | findings | info <n> | analyze | save | quit\n");
         while (true) {
             String line = prompt("dfir> ");
             if (line == null) line = "quit";
@@ -132,7 +138,11 @@ public class Main {
                 case "catalog" -> System.out.print(EvidenceCatalog.render());
                 case "info" -> info(inv, arg);
                 case "analyze" -> analyze(mgr, inv, arg);
-                case "save" -> { mgr.save(inv); System.out.println("Saved."); }
+                case "events" -> events(mgr, inv, arg);
+                case "event" -> event(mgr, inv, arg);
+                case "timeline" -> timeline(mgr, inv, arg);
+                case "findings" -> findings(mgr, inv, arg);
+                case "save" -> save(mgr, inv);
                 case "quit", "exit" -> {
                     char c = confirmExit(mgr, inv);
                     if (c == 'C') continue;
@@ -163,6 +173,11 @@ public class Main {
         }
         printProcessing(r.processing);
         System.out.println("Total evidence: " + inv.evidence().size());
+        if (!inv.evidence().isEmpty()) {
+            // scan does the whole investigation: parse, timeline, rules, findings, report
+            results = AnalysisEngine.run(mgr, inv, Year.now().getValue());
+            System.out.print(ResultsView.screen(results));
+        }
     }
 
     /** One short block: what was converted or extracted, what failed, and why. */
@@ -216,7 +231,10 @@ public class Main {
         }
     }
 
-    /** Reads supported evidence (converting or extracting first where needed), runs every rule, saves the report and a timeline. */
+    /** Latest analysis of the open case; the events/event/timeline/findings commands read from it. */
+    private static InvestigationResults results;
+
+    /** Runs the full investigation (convert, parse, correlate, report) and shows the results. */
     private static void analyze(InvestigationManager mgr, Investigation inv, String arg) throws IOException {
         if (inv.evidence().isEmpty()) { System.out.println("No evidence yet. Use: scan <directory>"); return; }
         int year = Year.now().getValue();
@@ -224,160 +242,71 @@ public class Main {
         if (first.matches("\\d{4}")) year = Integer.parseInt(first);
         else if (!first.isEmpty())
             System.out.println("Note: analyze needs no path, it uses every scanned file. Ignoring \"" + arg.trim() + "\".");
-
-        // Retry anything that was not converted/extracted yet (for example after fixing the tool paths); finished work is skipped.
-        EvidenceProcessor.Summary processing = EvidenceProcessor.process(mgr, inv, false);
-        if (!processing.messages.isEmpty()) printProcessing(processing);
-
-        List<LogEvent> events = new ArrayList<>();
-        List<Integer> used = new ArrayList<>();
-        Set<String> modules = new LinkedHashSet<>();
-        Set<String> notices = new LinkedHashSet<>();
-        Set<String> parsedHashes = new HashSet<>();
-        Map<String, Integer> eventsBySource = new LinkedHashMap<>();
-        int csvParsed = 0, hivesParsed = 0, evtxSeen = 0, evtxUsable = 0, evtxNotUsable = 0;
-        for (int i = 0; i < inv.evidence().size(); i++) {
-            Evidence ev = inv.evidence().get(i);
-            Path p = Paths.get(ev.path());
-            EvidenceClassifier.Classification c = EvidenceClassifier.classify(p);
-            if (c == null) continue;
-            if (!c.supported()) {
-                if (c.kind() != EvidenceClassifier.Kind.REGISTRY_LOG) notices.add(p.getFileName() + " (" + c.label() + "): " + c.hint());
-                else notices.add("Registry transaction logs (.LOG1/.LOG2) are kept as evidence only; replaying them into hives is not implemented");
-                continue;
-            }
-            // Identical content under two paths is skipped for logs (accidental copies would double-count), but never for
-            // registry hives: two hive files with the same bytes at different user paths are separate evidence.
-            boolean hive = c.parser() == EvidenceClassifier.Parser.USRCLASS || c.parser() == EvidenceClassifier.Parser.NTUSER;
-            if (!hive && !parsedHashes.add(c.parser() + ":" + ev.sha256())) {
-                notices.add(p.getFileName() + " has the same content as a file already analysed; skipped to avoid duplicate events");
-                continue;
-            }
-            String module;
-            int before = events.size();
-            try {
-                if (!InvestigationManager.sha256(p).equals(ev.sha256()))
-                    System.out.println("WARNING: " + p.getFileName() + " has changed since it was scanned (hash mismatch).");
-                switch (c.parser()) {
-                    case WTMP: events.addAll(new WtmpParser().parse(p)); module = "linux-auth"; break;
-                    case AUTH_LOG: events.addAll(new AuthLogParser().parse(p, year)); module = "linux-auth"; break;
-                    case MONGOD: events.addAll(new MongoLogParser().parse(p)); module = "mongodb"; break;
-                    case SHADOW: events.addAll(new ShadowParser().parse(p)); module = "linux-accounts"; break;
-                    case SHELL_HISTORY: events.addAll(new ShellHistoryParser().parse(p)); module = "shell-history"; break;
-                    case USRCLASS: {
-                        DerivedEvidence d = EvidenceProcessor.find(inv, ev.sha256(), EvidenceProcessor.SHELLBAGS_KIND);
-                        if (d == null || !d.usable()) { notices.add(notUsable(p, d)); continue; }
-                        events.addAll(new ShellbagParser().parse(Paths.get(d.derivedPath()), RegipyRunner.userOf(p), provenance(p, ev, d)));
-                        hivesParsed++; module = "windows-shellbags"; break;
-                    }
-                    case NTUSER: {
-                        DerivedEvidence d = EvidenceProcessor.find(inv, ev.sha256(), EvidenceProcessor.NTUSER_KIND);
-                        if (d == null || !d.usable()) { notices.add(notUsable(p, d)); continue; }
-                        NtuserParser np = new NtuserParser();
-                        events.addAll(np.parse(Paths.get(d.derivedPath()), RegipyRunner.userOf(p), provenance(p, ev, d)));
-                        for (String w : np.warnings()) notices.add(p.getFileName() + ": " + w);
-                        hivesParsed++; module = "windows-registry"; break;
-                    }
-                    case SHELLBAG_JSON: events.addAll(new ShellbagParser().parse(p)); module = "windows-shellbags"; break;
-                    case EVTX_RAW: {
-                        evtxSeen++;
-                        DerivedEvidence d = EvidenceProcessor.find(inv, ev.sha256(), EvidenceProcessor.EVTX_KIND);
-                        if (d == null || !d.usable()) { evtxNotUsable++; notices.add(notUsable(p, d)); continue; }
-                        EvtxCsvParser ep = new EvtxCsvParser();
-                        events.addAll(ep.parse(Paths.get(d.derivedPath()), p.getFileName().toString(), p.toAbsolutePath().toString()));
-                        for (String w : ep.warnings()) notices.add(w);
-                        evtxUsable++; csvParsed++; module = "windows-eventlogs"; break;
-                    }
-                    case EVTX_CSV: {
-                        EvtxCsvParser ep = new EvtxCsvParser();
-                        events.addAll(ep.parse(p));
-                        for (String w : ep.warnings()) notices.add(w);
-                        csvParsed++; module = "windows-eventlogs"; break;
-                    }
-                    case NTFS_CSV: events.addAll(new NtfsCsvParser().parse(p)); module = "ntfs"; break;
-                    case BTMP: events.addAll(new BtmpParser().parse(p)); module = "linux-auth"; break;
-                    case WEB_ACCESS: events.addAll(new WebAccessLogParser().parse(p)); module = "web-logs"; break;
-                    case PREFETCH_CSV: events.addAll(new PrefetchCsvParser().parse(p)); module = "prefetch"; break;
-                    default: continue;
-                }
-            } catch (IOException ex) {
-                System.out.println("Could not analyse " + p.getFileName() + ": " + ex.getMessage());
-                continue;
-            }
-            eventsBySource.put(p.getFileName().toString(), events.size() - before);
-            used.add(i);
-            modules.add(module);
-        }
-        for (String n : notices) System.out.println("Note: " + n);
-        if (used.isEmpty()) {
-            System.out.println("No readable evidence found. Use 'info' to see what each file is.");
-            return;
-        }
-        events = PathResolver.resolve(events);
-        events.sort(Comparator.comparing(LogEvent::time));
-
-        System.out.println("Processing summary: " + (evtxSeen > 0 ? "EVTX files " + evtxSeen + " (" + evtxUsable + " parsed, " + evtxNotUsable + " not usable); " : "")
-                + "CSV files parsed " + csvParsed + "; registry hives parsed " + hivesParsed + "; events generated " + events.size() + ".");
-
-        List<Rule> rules = List.of(new BruteForceRule(4), new MultiAccountRule(), new PersistenceRule(),
-                SourceAnomalyRule.connectionsWithoutMetadata(),
-                new NetworkShareRule(), new ArchiveBrowsingRule(), new SensitiveFolderRule(), new StagingArchiveRule(),
-                new PasswordLoginToPasswordlessAccountRule(), new SuspiciousCommandRule(),
-                new WindowsEventRule(), new ToolUsageRule(), new SensitiveFileAccessRule(), new FileDropRule(), new WebRequestRule(),
-                new ShellbagSummaryRule(), new RegistryArtifactRule());
-        List<Finding> findings = new ArrayList<>();
-        for (Rule r : rules) findings.addAll(r.evaluate(events));
-
-        StringBuilder report = new StringBuilder();
-        report.append("Case ").append(inv.caseId()).append(" - ").append(inv.name()).append("\n");
-        report.append("Events parsed: ").append(events.size()).append(", findings: ").append(findings.size()).append("\n\n");
-        for (Finding f : findings) {
-            report.append("[").append(f.severity()).append("] ").append(f.title()).append("\n  ")
-                  .append(f.description()).append("\n  Evidence:\n");
-            int shown = Math.min(5, f.evidence().size());
-            for (int i = 0; i < shown; i++) report.append("    ").append(f.evidence().get(i)).append("\n");
-            if (f.evidence().size() > shown) report.append("    ... ").append(f.evidence().size() - shown).append(" more\n");
-            report.append("\n");
-        }
-        System.out.println();
-        System.out.print(report);
-        Path caseDir = mgr.caseDir(inv.caseId());
-        Files.createDirectories(caseDir.resolve("findings"));
-        Files.createDirectories(caseDir.resolve("timeline"));
-        Files.writeString(caseDir.resolve("findings").resolve("findings.txt"), report.toString());
-
-        // The timeline is rebuilt from scratch on every run, so running analyze twice never duplicates events.
-        StringBuilder csv = new StringBuilder("time,type,user,ip,detail,source\n");
-        for (LogEvent e : events)
-            csv.append(e.time()).append(',').append(e.type()).append(',').append(q(e.user())).append(',')
-               .append(q(e.ip())).append(',').append(q(e.detail())).append(',').append(q(e.source())).append('\n');
-        Files.writeString(caseDir.resolve("timeline").resolve("timeline.csv"), csv.toString());
-
-        for (int i : used) inv.evidence().set(i, inv.evidence().get(i).withAnalysed(true));
-        for (String m : modules) if (!inv.modules().contains(m)) inv.modules().add(m);
-        inv.setFindings(findings.size());
-        mgr.audit(inv, "Analysed " + used.size() + " file(s): " + events.size() + " events, " + findings.size() + " findings");
-        mgr.autosave(inv);
-        System.out.println("Report saved to findings/findings.txt, full timeline to timeline/timeline.csv in the case folder.");
+        results = AnalysisEngine.run(mgr, inv, year);
+        System.out.print(ResultsView.screen(results));
     }
 
-    private static String notUsable(Path p, DerivedEvidence d) {
-        return p.getFileName() + " was not analysed: " + (d == null ? "it has not been converted or extracted yet" : d.status() + " - " + d.note());
+    /** The latest results, running the analysis first if this case has none yet. */
+    private static InvestigationResults current(InvestigationManager mgr, Investigation inv) throws IOException {
+        if (results != null && results.caseId.equals(inv.caseId())) return results;
+        if (inv.evidence().isEmpty()) { System.out.println("No evidence yet. Use: scan <directory>"); return null; }
+        results = AnalysisEngine.run(mgr, inv, Year.now().getValue());
+        return results;
     }
 
-    /** Where a registry event came from: the original hive, its hash, and how the JSON was made. */
-    private static Map<String, String> provenance(Path hive, Evidence ev, DerivedEvidence d) {
-        Map<String, String> m = new LinkedHashMap<>();
-        m.put("hive_path", hive.toAbsolutePath().toString());
-        m.put("hive_sha256", ev.sha256());
-        m.put("extractor", d.tool() + " " + d.toolVersion());
-        m.put("derived_file", d.derivedPath());
-        m.put("derived_sha256", d.derivedSha256());
-        return m;
+    /**
+     * events [word] [page]   or   events page <n>
+     * A word filters by event id, type, account, address, process, command or file. A lone number is an event id if the log
+     * has that event id (events 4688), otherwise a page number (events 2). Use "events page 2" to be explicit.
+     */
+    private static void events(InvestigationManager mgr, Investigation inv, String arg) throws IOException {
+        InvestigationResults r = current(mgr, inv);
+        if (r == null) return;
+        String[] t = arg.trim().isEmpty() ? new String[0] : arg.trim().split("\\s+");
+        int page = 1;
+        int end = t.length, start = 0;
+        if (t.length >= 2 && t[0].equalsIgnoreCase("page") && t[1].matches("\\d{1,6}")) {
+            page = Integer.parseInt(t[1]);
+            start = 2;
+        } else if (end > 0 && t[end - 1].matches("\\d{1,6}") && (end > 1 || !ResultsView.hasEventId(r, t[0]))) {
+            page = Integer.parseInt(t[end - 1]);
+            end--;
+        }
+        String filter = String.join(" ", java.util.Arrays.copyOfRange(t, start, Math.max(start, end)));
+        System.out.print(ResultsView.eventsPage(r, filter, page));
     }
 
-    private static String q(String s) {
-        return s == null ? "" : "\"" + s.replace("\"", "\"\"") + "\"";
+    private static void event(InvestigationManager mgr, Investigation inv, String arg) throws IOException {
+        InvestigationResults r = current(mgr, inv);
+        if (r == null) return;
+        try { System.out.print(ResultsView.eventDetail(r, Integer.parseInt(arg.trim()))); }
+        catch (NumberFormatException e) { System.out.println("Usage: event <number from the events or timeline list>"); }
+    }
+
+    private static void timeline(InvestigationManager mgr, Investigation inv, String arg) throws IOException {
+        InvestigationResults r = current(mgr, inv);
+        if (r == null) return;
+        int page = 1;
+        if (arg.trim().matches("\\d{1,6}")) page = Integer.parseInt(arg.trim());
+        System.out.print(ResultsView.timelinePage(r, page));
+    }
+
+    private static void findings(InvestigationManager mgr, Investigation inv, String arg) throws IOException {
+        InvestigationResults r = current(mgr, inv);
+        if (r == null) return;
+        if (arg.trim().matches("\\d{1,6}")) System.out.print(ResultsView.findingDetail(r, Integer.parseInt(arg.trim())));
+        else System.out.print(ResultsView.allFindings(r, 10));
+    }
+
+    /** save: stores the case, and refreshes the report and exports of the latest analysis. */
+    private static void save(InvestigationManager mgr, Investigation inv) throws IOException {
+        mgr.save(inv);
+        if (results != null && results.caseId.equals(inv.caseId())) {
+            ResultsView.writeFiles(mgr, inv, results);
+            System.out.println("Saved. Report: " + results.reportPath);
+        } else {
+            System.out.println("Saved. (No analysis has been run for this case yet; run 'analyze' to create the report.)");
+        }
     }
 
     /** Y = save, N = leave case.json as last saved, C = cancel. Returns the choice. */

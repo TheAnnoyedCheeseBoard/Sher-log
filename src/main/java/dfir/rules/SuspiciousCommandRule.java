@@ -27,6 +27,13 @@ public class SuspiciousCommandRule implements Rule {
                 "\\s-(enc|encodedcommand|e)\\s+[A-Za-z0-9+/=]{20,}|frombase64string|\\b(iex|invoke-expression)\\b|downloadstring|downloadfile"
                         + "|invoke-webrequest|\\biwr\\b|net\\.webclient|start-bitstransfer|amsiutils|amsiinitfailed"
                         + "|-nop\\b.*-w(indowstyle)?\\s+hidden|invoke-mimikatz|reflection\\.assembly"),
+        WINDOWS_CREDENTIAL_THEFT("Credential or directory-database tooling", Severity.HIGH,
+                "ntdsutil|ntds\\.dit|vssadmin(\\.exe)?\\s+(create|list)\\s+shadows?|reg(\\.exe)?\\s+save\\s+hklm\\\\(sam|system|security)|secretsdump|mimikatz|sekurlsa"
+                        + "|procdump[^|;]*lsass|comsvcs\\.dll[^|;]*minidump|diskshadow|esentutl[^|;]*ntds|wmic[^|;]*shadowcopy"),
+        LOLBIN_DOWNLOAD("Download through built-in Windows tools", Severity.HIGH,
+                "certutil(\\.exe)?[^|;]*-urlcache|bitsadmin[^|;]*/transfer|mshta(\\.exe)?\\s+(https?:|vbscript|javascript)|regsvr32[^|;]*/i:https?"),
+        DISCOVERY("System or domain discovery commands", Severity.INFO,
+                "\\bwhoami(\\.exe)?\\b|\\bnet1?(\\.exe)?\\s+(user|group|localgroup|accounts|view|share)\\b|\\bnltest\\b|\\bdsquery\\b|ipconfig(\\.exe)?\\s+/all|\\bsysteminfo\\b|\\bquser\\b"),
         DOWNLOAD("File downloaded from the internet", Severity.INFO,
                 "\\b(wget|curl)\\b[^|;]*https?://");
 
@@ -43,11 +50,20 @@ public class SuspiciousCommandRule implements Rule {
 
     @Override public String name() { return "suspicious-commands"; }
 
+    /** Labels of the non-informational categories a command line matches (used by the correlation rule). */
+    public static List<String> riskyLabels(String command) {
+        List<String> labels = new ArrayList<>();
+        if (command == null || command.isBlank()) return labels;
+        for (Category c : Category.values())
+            if (c.severity != Severity.INFO && c != Category.DOWNLOAD && c.pattern.matcher(command).find()) labels.add(c.label);
+        return labels;
+    }
+
     @Override
     public List<Finding> evaluate(List<LogEvent> events) {
         Map<String, List<LogEvent>> groups = new LinkedHashMap<>();
         for (LogEvent e : events) {
-            if (e.type() != Type.SHELL_COMMAND && e.type() != Type.SUDO_COMMAND && e.type() != Type.SCRIPT_BLOCK) continue;
+            if (e.type() != Type.SHELL_COMMAND && e.type() != Type.SUDO_COMMAND && e.type() != Type.SCRIPT_BLOCK && e.type() != Type.PROCESS_CREATED) continue;
             String cmd = commandOf(e);
             if (cmd.isEmpty()) continue;
             boolean matched = false;
@@ -76,7 +92,11 @@ public class SuspiciousCommandRule implements Rule {
             boolean noStamps = list.stream().anyMatch(e -> "file modified time".equals(e.attr("time_basis")));
             if (noStamps) d.append(". Note: this shell history has no timestamps, so the time shown is the history"
                     + " file's last-modified time; command order is preserved.");
-            out.add(new Finding(c.severity, name(), c.label + " by " + key[1], d.toString(), list));
+            boolean discovery = c == Category.DISCOVERY;
+            out.add(new Finding(c.severity, name(), c.label + " by " + (key[1].isEmpty() ? "(unknown account)" : key[1]),
+                    d + (discovery ? ". These commands are routine for administrators; seen together with other findings they can indicate reconnaissance." : ""),
+                    list, discovery ? Finding.Confidence.LOW : Finding.Confidence.MEDIUM,
+                    "The command line matches the pattern for: " + c.label.toLowerCase() + "."));
         }
         return out;
     }

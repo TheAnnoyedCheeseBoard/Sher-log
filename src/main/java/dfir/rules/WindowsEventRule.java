@@ -47,9 +47,18 @@ public class WindowsEventRule implements Rule {
         List<LogEvent> services = new ArrayList<>();
         for (LogEvent e : events) if (e.type() == Type.SERVICE_INSTALLED) services.add(e);
         if (!services.isEmpty())
-            out.add(new Finding(Severity.MEDIUM, name(), services.size() + " service(s) installed",
-                    "First at " + services.get(0).time() + ": " + services.get(0).detail()
-                            + ". New services are a common persistence method; check they are expected.", services));
+        {
+            List<LogEvent> unusual = new ArrayList<>();
+            for (LogEvent e : services) if (!Risky.reasons(e.attr("service_image")).isEmpty()) unusual.add(e);
+            for (LogEvent e : unusual)
+                out.add(new Finding(Severity.MEDIUM, name(), "Service installed with an unusual image: " + e.attr("service_name"),
+                        "Service '" + e.attr("service_name") + "' was installed at " + e.time() + " with image " + e.attr("service_image") + ". Flagged because it "
+                                + Risky.reasons(e.attr("service_image")) + ". New services are a common persistence method but are also normal software installs.",
+                        List.of(e), model.Finding.Confidence.MEDIUM, "Service image " + Risky.reasons(e.attr("service_image")) + "."));
+            out.add(new Finding(Severity.INFO, name(), services.size() + " service(s) installed",
+                    "First at " + services.get(0).time() + ": " + services.get(0).detail() + ". Check that new services are expected.", services,
+                    model.Finding.Confidence.HIGH, "Service installation events (7045) were recorded."));
+        }
         return out;
     }
 }

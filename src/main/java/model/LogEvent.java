@@ -12,7 +12,10 @@ public record LogEvent(LocalDateTime time, Type type, String user, String ip, St
         ACCOUNT_STATE, SHELL_COMMAND,
         LOG_CLEARED, RDP_CONNECTION, SERVICE_INSTALLED, FILE_ACTIVITY, FILE_CREATED,
         WEB_REQUEST, SCRIPT_BLOCK, PROGRAM_RUN,
-        REGISTRY_ARTIFACT }
+        REGISTRY_ARTIFACT,
+        PROCESS_CREATED, SCHEDULED_TASK, KERBEROS_TICKET, NETWORK_SHARE, GROUP_ENUMERATION, CREDENTIAL_ACCESS,
+        /** Any readable Windows event without a dedicated type; kept so no record is silently dropped. */
+        WINDOWS_EVENT }
 
     /** Convenience constructor for events that need no extra attributes. */
     public LogEvent(LocalDateTime time, Type type, String user, String ip, String detail, String source) {
@@ -27,7 +30,7 @@ public record LogEvent(LocalDateTime time, Type type, String user, String ip, St
 
     @Override
     public String toString() {
-        return time + "  " + type + (user == null || user.isEmpty() ? "" : "  user=" + user) + (ip == null ? "" : "  ip=" + ip)
+        return (time == null ? "(no timestamp)" : time.toString()) + "  " + type + (user == null || user.isEmpty() ? "" : "  user=" + user) + (ip == null ? "" : "  ip=" + ip)
                 + (detail == null || detail.isEmpty() ? "" : "  " + detail) + "  [" + source + "]";
     }
 }

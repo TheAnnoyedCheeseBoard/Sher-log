@@ -25,6 +25,17 @@ public final class EvidenceCatalog {
         ALL.add(t);
     }
 
+    private static final List<String> WINDOWS_EVENT_CHECKS = List.of(
+            "Every readable event is kept; events without dedicated handling become generic events (nothing is silently dropped)",
+            "Process creation (4688): risky command lines, credential or directory-database tooling, discovery commands (information only)",
+            "Scheduled tasks (4698-4702): tasks with risky actions flagged, ordinary tasks listed",
+            "Kerberos (4768, 4769): repeated failures, bursts of RC4 service tickets, many different services (leads, low confidence)",
+            "Network shares (5140, 5142, 5145): shares created, administrative shares accessed remotely",
+            "Credential Manager reads (5379) and local group enumeration (4799)",
+            "Logons (4624, 4625): brute force, login after failures, remote logon followed by unusual activity",
+            "Accounts created (4720), services installed (7045), PowerShell script blocks (4104), RDP connection events (1149), logs cleared (1102, 104)",
+            "SmartScreen debug records: tools run, sensitive documents opened");
+
     static {
         // ---- readable now: Linux ----
         add(Kind.AUTH_LOG, "Linux auth/syslog log", "auth.log, secure, messages, syslog (not .gz)", Status.READ,
@@ -63,11 +74,7 @@ public final class EvidenceCatalog {
         // ---- readable now: Windows (after conversion to CSV / JSON) ----
         add(Kind.EVTX_CSV, "EvtxECmd event log CSV", "any .csv made by EvtxECmd", Status.READ,
                 Set.of(Question.LOGINS, Question.ACTIVITY, Question.FILES, Question.PERSISTENCE, Question.COVER_UP),
-                List.of("Security/System log cleared (events 1102, 104)",
-                        "RDP logons (1149), logons and failed logons (4624, 4625) with source IP",
-                        "Accounts created (4720), services installed (7045)",
-                        "SmartScreen debug records: tools run (file search, cloud sync, secure delete, remote access), sensitive documents opened",
-                        "PowerShell script blocks (4104): encoded commands, download-and-run, AMSI bypass"), "");
+                WINDOWS_EVENT_CHECKS, "");
         add(Kind.NTFS_CSV, "MFTECmd CSV ($MFT or $J)", "any .csv made by MFTECmd for $MFT or $J", Status.READ,
                 Set.of(Question.FILES, Question.PERSISTENCE),
                 List.of("Programs or shortcuts written to the Startup folder or straight into AppData",
@@ -88,11 +95,8 @@ public final class EvidenceCatalog {
         // ---- recognised, convert or extract first ----
         add(Kind.EVTX_RAW, "Windows event log (.evtx)", "*.evtx", Status.READ,
                 Set.of(Question.LOGINS, Question.ACTIVITY, Question.FILES, Question.PERSISTENCE, Question.COVER_UP),
-                List.of("Converted to CSV automatically at scan time (original untouched, derived CSV tracked in the case), then:",
-                        "Security/System log cleared (1102, 104); RDP network connections (1149); logons and failed logons (4624, 4625)",
-                        "Accounts created (4720), services installed (7045), PowerShell script blocks (4104)",
-                        "SmartScreen debug records: tools run, sensitive documents opened"),
-                "needs EvtxECmd and .NET: set 'evtxecmd' (and 'dotnet') in config/sherlock.properties");
+                WINDOWS_EVENT_CHECKS,
+                "converted automatically at scan time with EvtxECmd (needs .NET): set 'evtxecmd' and 'dotnet' in sherlock.properties");
         add(Kind.MFT_RAW, "NTFS $MFT (raw)", "$MFT", Status.CONVERT, Set.of(Question.FILES, Question.PERSISTENCE), List.of(),
                 "MFTECmd.exe -f '$MFT' --csv <output folder>, then scan the CSV");
         add(Kind.J_RAW, "NTFS $J USN journal (raw)", "$J (in $Extend)", Status.CONVERT, Set.of(Question.FILES, Question.PERSISTENCE), List.of(),
